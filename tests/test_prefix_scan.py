@@ -9,6 +9,7 @@ prefix too short to reach every channel's Parameter datagram must be rejected
 rather than reported.
 """
 
+import struct
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from aa_si_calibration.calibration import (
     _read_config_from_prefix,
     read_raw_file_config,
 )
-from aa_si_calibration.raw_reader_api import process_raw_file
+from aa_si_calibration.raw_reader_api import _iter_datagrams, process_raw_file, scan_ek80_file
 
 REPO = Path(__file__).resolve().parent.parent
 EK80_DIRS = [
@@ -260,3 +261,50 @@ def test_climbing_transfers_each_byte_once(monkeypatch):
         assert start == prev_end
     fetched = sum(end - start for start, end in ranges)
     assert fetched == ranges[-1][1], "total fetched should equal the final prefix"
+
+
+def _datagram(kind, body):
+    """One Simrad datagram: size, type, NT time, body, trailing size."""
+    size = 12 + len(body)
+    return struct.pack("=I4sQ", size, kind, 0) + body + struct.pack("=I", size)
+
+
+XML_PARAMETER = (
+    b'<?xml version="1.0" encoding="utf-8"?><Parameter><Channel ChannelID="WBT 1"'
+    b' PulseDuration="0.001024" TransmitPower="1000" /></Parameter>'
+)
+
+
+@pytest.mark.parametrize("kept", [0, 4, 40])
+def test_a_datagram_cut_by_the_prefix_is_not_read(tmp_path, kept):
+    """A prefix ending inside an XML0 datagram drops it instead of parsing it.
+
+    HB2407 D20240905-T051837 has an XML0 datagram starting 20 bytes before the
+    8 MiB rung, so the first prefix held 4 bytes of its body, and the parser's
+    recovery returned no element at all.
+    """
+    whole = _datagram(b"XML0", XML_PARAMETER)
+    cut = _datagram(b"XML0", XML_PARAMETER)[: 16 + kept]
+    raw = tmp_path / "prefix.raw"
+    raw.write_bytes(whole + cut)
+
+    datagrams = list(_iter_datagrams(raw, read_types=(b"XML0",)))
+    scan = scan_ek80_file(raw)
+
+    assert [body for _, _, body in datagrams] == [XML_PARAMETER]
+    assert len(scan["xml_dicts"]) == 1
+    assert scan["xml_dicts"][0]["tag"] == "Parameter"
+
+
+def test_an_unreadable_xml_datagram_is_skipped(tmp_path):
+    """A whole XML0 datagram with no element in it is skipped.
+
+    The recovering parser returns None for it rather than raising.
+    """
+    raw = tmp_path / "garbled.raw"
+    empty = b'<?xml version="1.0" encoding="utf-8"?>'
+    raw.write_bytes(_datagram(b"XML0", empty) + _datagram(b"XML0", XML_PARAMETER))
+
+    scan = scan_ek80_file(raw)
+
+    assert [d["tag"] for d in scan["xml_dicts"]] == ["Parameter"]

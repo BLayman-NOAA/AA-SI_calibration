@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: a prefix scan that ends inside an XML datagram
+- The datagram walker in `raw_reader_api` stops at an XML0 or NME0 datagram
+  the file ends inside, instead of passing on the cut piece. The prefix scan
+  reads a file's leading 8 MiB first, and on HB2407 D20240905-T051837 that cut
+  left 4 bytes of an XML0 body, which the recovering parser turned into no
+  element at all: `read_raw_file_config` failed with "'NoneType' object has no
+  attribute 'tag'". A whole file reads as before. An XML0 datagram with no
+  element in it is now skipped too.
+
 ### Changed: the last ping time of a remote raw file is one request
 - `last_ping_time` fetches the last 256 KiB of a remote file in one request
   and walks back to the last ping in memory. It used to make two requests per

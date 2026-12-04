@@ -267,6 +267,10 @@ def _iter_datagrams(raw_path, read_types=(b"XML0", b"NME0")):
             only. All other types are skipped with a seek and yield a body of
             None, so the large RAW3 sample payloads are never transferred.
 
+    A datagram of a read type that the file ends inside is not yielded and
+    ends the walk. A file's leading bytes, as the prefix scan reads them,
+    usually end mid datagram, and the cut piece is not a datagram.
+
     Yields:
         Tuples of (dg_type, timestamp, body), where timestamp is a UTC datetime
         or None when the raw NT value is out of range.
@@ -285,6 +289,8 @@ def _iter_datagrams(raw_path, read_types=(b"XML0", b"NME0")):
 
             if dg_type in read_types:
                 rest = fid.read(dg_size - 8)
+                if len(rest) < dg_size - 8:
+                    break
                 yield dg_type, timestamp, rest[: dg_size - 12]
             else:
                 fid.seek(dg_size - 8, 1)
@@ -298,9 +304,12 @@ def _read_xml_roots(raw_path):
         if dg_type != b"XML0":
             continue
         try:
-            yield ET.fromstring(body, parser=parser)
+            root = ET.fromstring(body, parser=parser)
         except ET.XMLSyntaxError:
             continue
+        # The recovering parser returns None for a body it cannot read at all.
+        if root is not None:
+            yield root
 
 
 def read_ek80_xml_as_dict(raw_path):
@@ -753,7 +762,8 @@ def scan_ek80_file(raw_path):
                 root = ET.fromstring(body, parser=xml_parser)
             except ET.XMLSyntaxError:
                 continue
-            xml_dicts.append(_xml_element_to_dict(root))
+            if root is not None:
+                xml_dicts.append(_xml_element_to_dict(root))
         elif dg_type == b"NME0":
             _accumulate_nme0(body, timestamp, gps_state)
 
