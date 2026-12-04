@@ -10,7 +10,9 @@ only a local user can reach.
 
 The endpoints are served by the AA_SI_UI backend, under `src/backend`. Every
 call requires a logged in user, and the UI reaches them as
-`/api/calibration/...`. Every payload in this document was generated from the
+`/api/calibration/...`. Cloud storage is read and written with that user's
+Google credentials, so the user needs access to the input, cache and
+Calibration folders. Every payload in this document was generated from the
 running code rather than written by hand.
 
 For what is left before the backend can be deployed and used from the UI, see
@@ -598,8 +600,11 @@ submission form's `calFileURI` takes.
         ...
 ```
 
-`Standardized_Reports/` holds the same per-channel files a local run writes to
-`single_channel_calibration_files/`, rendered by the same code. They are named
+`Standardized_Reports/` holds the per-channel files the mapping uses: those
+`channel_mapping.yaml` names, and the sources of any record it averaged or
+merged, as `calibration_provenance.yaml` lists them. Channels the mapping does
+not use are left out. The files are rendered by the same code a local run uses
+for `single_channel_calibration_files/`. They are named
 by each channel's file key, which is exactly what `channel_mapping.yaml` refers
 to, so the archive resolves against itself years later with nothing else around.
 The bytes do not depend on where the archive went: a copy written to a folder
@@ -1143,6 +1148,7 @@ FastAPI's own error bodies, and a 503 carries only `message`.
 | Condition | Status | Detail |
 | --- | --- | --- |
 | Not logged in | 401 | The session cookie is missing, expired or invalid. |
+| Google sign-in missing or expired | 401 | The session holds no Google refresh token, or Google no longer accepts it. Logging in again fixes both. |
 | Invalid request | 422 | A required field is missing, a survey field is not a plain folder name, an input folder is not `gs://`, or the body carries a field the call does not accept, such as `conflict_resolution` or `archive_dir`. FastAPI's validation body names the field. |
 | Service not configured | 503 | `CALIBRATION_CACHE_DIR` is not set, or `CALIBRATION_ARCHIVE_ROOT` for the archive call. The rest of the API is unaffected. |
 | Unknown conflict id | 400 | `ValueError: Unknown conflict id(s): ...`. Usually means `override_channels` changed between calls, so the ids no longer match. The message lists the valid ids. |

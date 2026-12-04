@@ -219,7 +219,7 @@ def test_climbing_transfers_each_byte_once(monkeypatch):
     place rather than being replaced.
     """
     fsspec = pytest.importorskip("fsspec")
-    from aa_si_calibration import _storage, calibration
+    from aa_si_calibration import _storage, calibration, raw_file_times
 
     raw_path = _ek80_files()[0]
     url = f"memory://once/{raw_path.name}"
@@ -244,6 +244,8 @@ def test_climbing_transfers_each_byte_once(monkeypatch):
 
     monkeypatch.setattr(_storage, "get_fs", spy_get_fs)
     monkeypatch.setattr(calibration, "_PREFIX_LADDER_START", 64 * 2**10)
+    # The last ping time comes from a separate read at the end of the file.
+    monkeypatch.setattr(raw_file_times, "last_ping_time", lambda *a, **k: None)
     try:
         config = calibration._read_config_from_prefix(
             url, PREFIX_BYTES, None, verbose=False

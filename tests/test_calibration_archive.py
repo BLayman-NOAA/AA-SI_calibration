@@ -19,6 +19,7 @@ import fsspec
 import pytest
 import yaml
 
+from aa_si_calibration import _console
 from aa_si_calibration import archive
 from aa_si_calibration import provenance as provenance_module
 from aa_si_calibration import standardized_file_lib as sfl
@@ -446,3 +447,203 @@ def test_other_files_in_a_remote_destination_do_not_block(supplied):
 
     assert fs.cat_file(report) == b"<cal/>"
     assert fs.exists("/surveys/RL2307/Calibration/channel_mapping.yaml")
+
+
+# ---------------------------------------------------------------------------
+# Only what the mapping uses
+# ---------------------------------------------------------------------------
+
+
+def _five_channels():
+    """Five channels with distinct keys, at 18, 38, 70, 120 and 200 kHz."""
+    channels = [
+        _channel(
+            channel=f"ES{khz}-7C Serial No: {khz} - Narrow",
+            frequency=[khz * 1000.0],
+            transducer_model=f"ES{khz}-7C",
+            transducer_serial_number=str(khz),
+            nominal_transducer_frequency=khz * 1000,
+            frequency_start=khz * 1000,
+            frequency_end=khz * 1000,
+            source_filenames=[f"cal_{khz}kHz_CW.xml"],
+        )
+        for khz in (18, 38, 70, 120, 200)
+    ]
+    return _payload(channels)
+
+
+def _combined_case():
+    """A mapping naming one merged record, whose sources include an average.
+
+    The merge is of channel 1 and an average of channels 2 and 3. Channel 4
+    is not used at all.
+    """
+    payload = _five_channels()
+    merged, first, second, third, unused = _stems(payload)
+    mapping = {"2307RL_FM-D20230718-T035600.raw": {"WBT 1-15 ES120-7C": merged}}
+    provenance = {
+        "schema_version": "1",
+        "calibration_files": {
+            merged: {
+                "is_merged": True,
+                "merged_from": [
+                    {"calibration_key": first},
+                    {
+                        "calibration_key": "an-average-made-only-to-merge",
+                        "average_of": [
+                            {"calibration_key": second},
+                            {"calibration_key": third},
+                        ],
+                    },
+                ],
+            },
+        },
+    }
+    return payload, mapping, provenance, unused
+
+
+def test_a_channel_the_mapping_does_not_use_is_left_out(tmp_path, supplied):
+    payload = _five_channels()
+    used = _stems(payload)[:2]
+    mapping = {
+        "2307RL_CW-D20230717-T163046.raw": {
+            "WBT 1-15 ES-1": used[0], "WBT 2-15 ES-2": used[1],
+        }
+    }
+    destination = tmp_path / "archive"
+
+    result = archive.save_calibration_archive(
+        destination,
+        single_channel_data=payload,
+        mapping_dict=mapping,
+        provenance=supplied["provenance"],
+    )
+
+    assert _archived_stems(destination) == sorted(used)
+    assert result["channel_count"] == 2
+
+
+def test_the_sources_of_a_combined_record_are_kept(tmp_path):
+    payload, mapping, provenance, unused = _combined_case()
+    destination = tmp_path / "archive"
+
+    result = archive.save_calibration_archive(
+        destination, single_channel_data=payload, mapping_dict=mapping,
+        provenance=provenance,
+    )
+
+    assert _archived_stems(destination) == sorted(
+        key for key in _stems(payload) if key != unused
+    )
+    assert result["channel_count"] == 4
+
+
+def test_the_folder_route_finds_the_sources_the_mapping_set_aside(tmp_path):
+    """The mapping moves the sources of a combined record to unused_calibration_files."""
+    payload, mapping, provenance, unused = _combined_case()
+    merged = mapping["2307RL_FM-D20230718-T035600.raw"]["WBT 1-15 ES120-7C"]
+    base = tmp_path / "outputs" / "calibration"
+    _write_outputs_folder(base, {
+        "single_channel_data": {"channels": [
+            ch for ch in payload["channels"] if ch["_calibration_file_key"] == merged
+        ]},
+        "mapping_dict": mapping,
+        "provenance": provenance,
+    })
+    aside = base / "unused_calibration_files"
+    aside.mkdir()
+    for channel in payload["channels"]:
+        if channel["_calibration_file_key"] != merged:
+            (aside / f"{channel['_calibration_file_key']}.yaml").write_text(
+                sfl.dump_channel_yaml(channel)
+            )
+    from_folder = tmp_path / "from_folder"
+    from_data = tmp_path / "from_data"
+
+    archive.save_calibration_archive(from_folder, output_base=base)
+    archive.save_calibration_archive(
+        from_data, single_channel_data=payload, mapping_dict=mapping,
+        provenance=provenance,
+    )
+
+    assert _archived_stems(from_folder) == _archived_stems(from_data)
+    assert unused not in _archived_stems(from_folder)
+
+
+def test_the_folder_route_passes_over_an_empty_unused_folder(tmp_path, supplied):
+    """The mapping creates the folder even when it sets nothing aside."""
+    base = tmp_path / "outputs" / "calibration"
+    _write_outputs_folder(base, supplied)
+    (base / "unused_calibration_files").mkdir()
+    destination = tmp_path / "archive"
+
+    result = archive.save_calibration_archive(destination, output_base=base)
+
+    assert result["channel_count"] == 2
+    assert _archived_stems(destination) == sorted(
+        _stems(supplied["single_channel_data"])
+    )
+
+
+def test_a_key_in_both_folders_is_archived_from_the_single_channel_one(
+    tmp_path, supplied
+):
+    base = tmp_path / "outputs" / "calibration"
+    _write_outputs_folder(base, supplied)
+    current = supplied["single_channel_data"]["channels"][0]
+    key = current["_calibration_file_key"]
+    aside = base / "unused_calibration_files"
+    aside.mkdir()
+    (aside / f"{key}.yaml").write_text(
+        sfl.dump_channel_yaml(dict(current, transmit_power=1000.0))
+    )
+    destination = tmp_path / "archive"
+
+    result = archive.save_calibration_archive(destination, output_base=base)
+
+    assert result["channel_count"] == 2
+    archived = destination / archive.REPORTS_DIRNAME / f"{key}.yaml"
+    assert yaml.safe_load(archived.read_text())["transmit_power"] == 2000.0
+
+
+def test_sources_the_mapping_deleted_are_warned_about_not_refused(
+    tmp_path, monkeypatch
+):
+    """A mapping run with keep_unused=False leaves only the combined record."""
+    payload, mapping, provenance, unused = _combined_case()
+    merged = mapping["2307RL_FM-D20230718-T035600.raw"]["WBT 1-15 ES120-7C"]
+    base = tmp_path / "outputs" / "calibration"
+    _write_outputs_folder(base, {
+        "single_channel_data": {"channels": [
+            ch for ch in payload["channels"] if ch["_calibration_file_key"] == merged
+        ]},
+        "mapping_dict": mapping,
+        "provenance": provenance,
+    })
+    shown = []
+    monkeypatch.setattr(
+        _console, "console_print", lambda *a, **_k: shown.append(" ".join(map(str, a)))
+    )
+    destination = tmp_path / "archive"
+
+    result = archive.save_calibration_archive(destination, output_base=base)
+
+    assert _archived_stems(destination) == [merged]
+    assert result["channel_count"] == 1
+    sources = sorted(key for key in _stems(payload) if key not in (merged, unused))
+    assert "WARNING: 3 calibration file(s)" in shown[0]
+    assert shown[1:] == [f"  - {key}" for key in sources]
+
+
+def test_a_complete_archive_gives_no_warning(tmp_path, monkeypatch):
+    """An average made only to be merged has no file and is not missed."""
+    payload, mapping, provenance, _unused = _combined_case()
+    shown = []
+    monkeypatch.setattr(_console, "console_print", shown.append)
+
+    archive.save_calibration_archive(
+        tmp_path / "archive", single_channel_data=payload, mapping_dict=mapping,
+        provenance=provenance,
+    )
+
+    assert shown == []

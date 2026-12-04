@@ -11,7 +11,8 @@ location the caller named:
     <archive_dir>/calibration_provenance.yaml
     <archive_dir>/Standardized_Reports/<calibration file key>.yaml
 
-Everything is rendered from data, so a caller that holds the phase outputs and
+Only the channel files the mapping uses are archived: those it names, and the
+sources of any record it averaged or merged. Everything is rendered from data, so a caller that holds the phase outputs and
 has never seen the outputs folder can archive them. Falling back to reading the
 folder is a convenience for a local run, where the data is already on disk.
 """
@@ -23,6 +24,7 @@ from pathlib import Path
 import yaml
 
 from aa_si_calibration import _artifacts
+from aa_si_calibration import _console
 from aa_si_calibration import _storage
 from aa_si_calibration.mapping_algorithm import (
     dump_mapping_yaml,
@@ -40,6 +42,7 @@ MAPPING_FILENAME = "channel_mapping.yaml"
 #: Where the phases write, relative to a calibration output_base. Mirrors
 #: calibration._calibration_dirs, which creates them.
 _SINGLE_CHANNEL_DIRNAME = "single_channel_calibration_files"
+_UNUSED_DIRNAME = "unused_calibration_files"
 _MAPPING_DIRNAME = "mapping_files"
 
 
@@ -94,6 +97,23 @@ def _resolve_content(single_channel_data, mapping_dict, provenance, base):
         single_channel_data = json_safe(
             load_calibration_data_from_single_files(single_cal_dir)
         )
+        # The mapping sets aside the sources of a record it averaged or merged,
+        # and the archive keeps them. The folder is empty when it set none
+        # aside. A key in both folders is archived from the single-channel
+        # one, which holds the newer copy.
+        unused_dir = Path(base) / _UNUSED_DIRNAME
+        if [*unused_dir.glob("*.yaml"), *unused_dir.glob("*.yml")]:
+            in_use = {
+                channel["_calibration_file_key"]
+                for channel in single_channel_data["channels"]
+            }
+            single_channel_data["channels"] += [
+                channel
+                for channel in json_safe(
+                    load_calibration_data_from_single_files(unused_dir)
+                )["channels"]
+                if channel["_calibration_file_key"] not in in_use
+            ]
 
     channels = single_channel_data
     if isinstance(channels, dict):
@@ -213,6 +233,70 @@ def _check_mapping_is_covered(keys, mapping_dict):
         )
 
 
+def _combined_sources(provenance):
+    """The sources of every record the mapping averaged or merged.
+
+    Returns:
+        list: Each source as the provenance report describes it, including
+        the sources of an average made only to be merged.
+    """
+    entries = (provenance or {}).get("calibration_files") or {}
+    pending = [
+        source
+        for entry in entries.values() if isinstance(entry, dict)
+        for source in (entry.get("averaged_from") or []) + (entry.get("merged_from") or [])
+    ]
+    sources = []
+    while pending:
+        source = pending.pop()
+        if isinstance(source, dict):
+            sources.append(source)
+            pending.extend(source.get("average_of") or [])
+    return sources
+
+
+def _used_keys(mapping_dict, provenance):
+    """The calibration keys the mapping uses.
+
+    Those it names, and the sources of any record it averaged or merged, as the
+    provenance report lists them.
+    """
+    used = {
+        cal_key
+        for channel_keys in mapping_dict.values()
+        for cal_key in channel_keys.values()
+    }
+    used.update(
+        source.get("calibration_key") for source in _combined_sources(provenance)
+    )
+    return used
+
+
+def _warn_absent_sources(provenance, keys):
+    """Report sources the provenance names that no channel was supplied for.
+
+    Not an error: a mapping run with ``keep_unused=False`` deletes the sources
+    of a record it combined, and the archived mapping resolves without them.
+    An average made only to be merged is described through its own sources,
+    which are the ones counted.
+    """
+    named = {
+        source.get("calibration_key")
+        for source in _combined_sources(provenance)
+        if not source.get("average_of")
+    }
+    absent = sorted(named - set(keys) - {None})
+    if not absent:
+        return
+    _console.console_print(
+        f"\nWARNING: {len(absent)} calibration file(s) the provenance names as "
+        f"a source of an averaged or merged record are not among the channels. "
+        f"The archive is written without them."
+    )
+    for key in absent:
+        _console.console_print(f"  - {key}")
+
+
 def _holds_an_archive(archive_dir, reports_dir, options):
     """True when *archive_dir* already holds a file an archive writes.
 
@@ -262,8 +346,9 @@ def save_calibration_archive(
     """Write the finished calibration outputs to *archive_dir* for keeping.
 
     Writes ``channel_mapping.yaml`` and ``calibration_provenance.yaml`` at the
-    top of the directory, and one file per channel under
-    ``Standardized_Reports/``. The channel files are named by each channel's
+    top of the directory, and one file per channel the mapping uses under
+    ``Standardized_Reports/``: the channels it names and the sources of any
+    record it averaged or merged. Unused channels are left out. The channel files are named by each channel's
     ``_calibration_file_key``, which is what the mapping refers to, so the
     archive resolves against itself.
 
@@ -276,8 +361,9 @@ def save_calibration_archive(
         archive_dir: Directory to write the archive into. May be a remote
             fsspec URL (e.g. gs://bucket/surveys/RL2307/calibration).
         single_channel_data: The standardized channels, as returned on the
-            standardization step's single_channel_data output. Read from
-            single_channel_calibration_files/ when omitted.
+            mapping step's single_channel_data output. Read from
+            single_channel_calibration_files/ and unused_calibration_files/
+            when omitted.
         mapping_dict: Each raw file's channels mapped to their calibration key,
             from the mapping step. Read from channel_mapping.yaml when omitted.
         provenance: The provenance report from the mapping step. Read from
@@ -295,8 +381,13 @@ def save_calibration_archive(
             - mapping_path: Full path of the archived mapping file.
             - provenance_path: Full path of the archived provenance report.
             - reports_dir: The Standardized_Reports folder.
-            - channel_count: How many channel files were written.
+            - channel_count: How many channel files were written, the
+              unused ones left out.
             - files_written: Every path written, in write order.
+
+        A source of an averaged or merged record that is not among the
+        channels is reported on the terminal and the archive is written
+        without it.
 
     Raises:
         ValueError: If content is neither supplied nor on disk; if the mapping
@@ -316,6 +407,11 @@ def save_calibration_archive(
     )
     file_keys = _check_file_keys(channels)
     _check_mapping_is_covered(file_keys, mapping_dict)
+    used = _used_keys(mapping_dict, provenance)
+    _warn_absent_sources(provenance, file_keys)
+    left_out = sum(1 for key in file_keys if key not in used)
+    channels = [ch for key, ch in zip(file_keys, channels) if key in used]
+    file_keys = [key for key in file_keys if key in used]
 
     options = _storage.execution_storage_options() if _storage.is_remote(
         archive_dir
@@ -356,6 +452,8 @@ def save_calibration_archive(
         print(f"  {MAPPING_FILENAME} ({len(mapping_dict)} raw file(s))")
         print(f"  {PROVENANCE_FILENAME}")
         print(f"  {REPORTS_DIRNAME}/ ({len(channels)} channel file(s))")
+        if left_out:
+            print(f"  {left_out} channel file(s) the mapping does not use were left out")
 
     return {
         "archive_dir": str(archive_dir),

@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the last ping time of a remote raw file is one request
+- `last_ping_time` fetches the last 256 KiB of a remote file in one request
+  and walks back to the last ping in memory. It used to make two requests per
+  record, and an EK80 file ends with a run of navigation and motion records
+  after its last ping, so the walk cost 8 to 26 requests per file. On 12
+  RL2307 files read from a workstation it went from 1.8 s to 0.15 s per file,
+  which is most of the per-file cost of the prefix scan. A ping datagram
+  larger than the held tail costs one more 16 byte read. Results are
+  unchanged on 12 RL2307 and 8 HB1603 files. Mirrored in
+  `aa_si_utils.raw_file_times`.
+
+### Added: calibration parameters with no value can be left out
+- `extract_standardized_calibration_parameters` takes `omit_unset`. Set, it
+  leaves out of `cal_params` every parameter the calibration gives no value
+  for on any channel, so echopype uses the value the raw file records. An EK80
+  calibration file reports no angle sensitivity (HB2407's leave the element
+  empty); passed on as None it ended up in the Sv dataset, where echopype's
+  split-beam angle step failed on it. The default, False, returns every
+  parameter as before.
+
+### Changed: the archive keeps only the calibrations the mapping uses
+- `save_calibration_archive` writes to `Standardized_Reports/` only the channel
+  files the mapping names and the sources of any record it averaged or merged.
+  It used to write every channel it was given, so an archive saved from the
+  mapping step's data (the metadata UI's route) also held the unused
+  calibrations, while one read from the outputs folder lacked the sources of
+  combined records. Reading the folder now also reads
+  `unused_calibration_files/`, where the mapping sets those sources aside.
+- Reading the outputs folder passes over an empty `unused_calibration_files/`,
+  which is how the mapping leaves it when nothing was averaged or merged.
+- A calibration file key found in both `single_channel_calibration_files/`
+  and `unused_calibration_files/` is archived from the single-channel folder,
+  which holds the newer copy. Duplicate keys in data the caller passes are
+  still refused.
+- A source of an averaged or merged record that the provenance names and the
+  channels lack is reported on the terminal, and the archive is written
+  without it. A mapping run with `keep_unused=False` deletes those sources.
+
+### Changed: a parameter set on some channels only is reported
+- `extract_standardized_calibration_parameters` prints a warning naming each
+  calibration parameter that has a value on some channels and none on others,
+  and the channels without one. The values are returned as before, with or
+  without `omit_unset`. Sv does not read the angle parameters and still
+  computes; split-beam angles need a value on every channel.
+
 ### Changed: averaging across spheres, coverage from measured points, warnings as data
 - An average may combine calibrations made with different spheres, as a merge
   already could. `sphere_diameter` and `sphere_material` left the fields every

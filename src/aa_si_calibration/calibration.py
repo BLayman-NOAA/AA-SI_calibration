@@ -472,10 +472,46 @@ def _calibration_gap_warning(filename, channel_id, cal_key, cal_data, centre):
     )
 
 
+def _is_unset(value):
+    """Whether a calibration parameter has no value on any channel."""
+    if value is None:
+        return True
+    return isinstance(value, list) and all(item is None for item in value)
+
+
+def _warn_partly_set(cal_params, channel_ids, filename):
+    """Report parameters with a value on some channels and none on others.
+
+    echopype takes such a parameter as given, and a step that needs it on
+    every channel stops at a channel without it. Sv does not read the angle
+    parameters, so a gap in one of those only matters to a run that computes
+    split-beam angles.
+    """
+    partly_set = {
+        name: [
+            str(channel_id)
+            for channel_id, item in zip(channel_ids, value) if item is None
+        ]
+        for name, value in cal_params.items()
+        if isinstance(value, list) and not _is_unset(value)
+        and any(item is None for item in value)
+    }
+    if not partly_set:
+        return
+    _console.console_print(
+        f"\nWARNING: {filename} has {len(partly_set)} calibration parameter(s) "
+        f"with a value on some channels and none on others. They are passed on "
+        f"as they are, and a step that needs one on every channel, such as the "
+        f"split-beam angles, stops at a channel without it:"
+    )
+    for name, without in partly_set.items():
+        _console.console_print(f"  - {name}: no value on {', '.join(without)}")
+
+
 def extract_standardized_calibration_parameters(
     calibration_dict, mapping_dict, filename=None, echodata=None, raw_file_path=None,
     unmapped_channels="warn", output_logs_folder=None, waveform_mode=None,
-    encode_mode=None,
+    encode_mode=None, omit_unset=False,
 ):
     """Extract standardized calibration parameters in the comparison format.
 
@@ -535,6 +571,14 @@ def extract_standardized_calibration_parameters(
         encode_mode: The ``encode_mode`` the Sv step passes to echopype,
             ``"complex"`` or ``"power"``. Given with *waveform_mode* or not
             at all.
+        omit_unset: Leave out of ``cal_params`` every parameter the
+            calibration gives no value for on any channel, so echopype uses
+            the value the raw file records. An EK80 calibration file reports
+            no angle sensitivity, and a None passed on in its place ends up in
+            the Sv dataset, where echopype's split-beam angle step fails on
+            it. False (the default) returns every parameter, unset or not.
+            A parameter with a value on some channels and none on others is
+            returned as it is either way, and reported on the terminal.
 
     Returns:
         dict with keys ``cal_params``, ``env_params``, ``other_params``.
@@ -674,6 +718,12 @@ def extract_standardized_calibration_parameters(
         "angle_sensitivity_athwartship": _param("echoangle_major_sensitivity"),
         "angle_sensitivity_alongship": _param("echoangle_minor_sensitivity"),
     }
+    _warn_partly_set(cal_params, ordered_channel_ids, filename)
+    if omit_unset:
+        cal_params = {
+            name: value for name, value in cal_params.items()
+            if not _is_unset(value)
+        }
 
     env_params = {
         "sound_speed": _scalar("sound_speed_indicative"),

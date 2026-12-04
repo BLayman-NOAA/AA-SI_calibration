@@ -57,7 +57,8 @@ Set these on the backend, in `.env` locally and on the Cloud Run service.
 | `CALIBRATION_CACHE_DIR` | yes | The root of the shared survey cache, `gs://ggn-nmfs-aa-prod-1-data/derived_products/Shared_Cache` in production. Each cruise gets a `<ship>/<cruise_id>` subfolder, shared with recipe manager users. |
 | `CALIBRATION_ARCHIVE_ROOT` | yes, for archive | The `gs://` folder that ship folders sit under, `gs://ggn-nmfs-aa-prod-1-data/HDD` in production. The calibration is saved to `<ship>/<cruise_id>/<sonar_model>/Calibration` under it. |
 | `CALIBRATION_EXECUTOR` | no | `sequential` (default) or `dask`. Use `dask` to scan raw files in parallel. |
-| `CALIBRATION_DASK_WORKERS` | no | Number of workers when using `dask`. Defaults to the CPU count. |
+| `CALIBRATION_DASK_SCHEDULER` | no | `threads` (default) or `processes`, the kind of worker `dask` uses. The scan waits on storage reads, so threads are about as fast and each extra worker costs far less memory. |
+| `CALIBRATION_DASK_WORKERS` | no | Number of workers when using `dask`. Defaults to the CPU count. It can be higher than the CPU count, since the workers mostly wait on storage. |
 | `CALIBRATION_WORK_DIR` | no | Local scratch folder. Defaults to the system temp folder. |
 
 Until the two required values are set, the calibration endpoints return 503.
@@ -65,7 +66,9 @@ The rest of the API is unaffected.
 
 ## Step 2: Grant storage access
 
-The backend's service account needs:
+The endpoints reach cloud storage with the logged in user's Google
+credentials, not the backend's service account. Each user who runs a
+calibration needs:
 
 - read access to the raw data and manufacturer calibration folders
 - read and write on the cache folder
